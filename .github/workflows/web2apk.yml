@@ -1,0 +1,123 @@
+name: Web to APK
+run-name: "web2apk ${{ inputs.run_key }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_url:
+        description: "URL website"
+        required: true
+      app_name:
+        description: "Nama aplikasi"
+        required: true
+      icon_url:
+        description: "URL icon PNG"
+        required: false
+        default: ""
+      run_key:
+        description: "ID unik run"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Buat project WebView
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          ICON_URL: ${{ inputs.icon_url }}
+        run: |
+          set -e
+          flutter create --org com.web2apk --project-name webapp --platforms=android app
+          cd app
+          flutter pub add webview_flutter
+          flutter pub add --dev flutter_launcher_icons
+          mkdir -p assets
+          if [ -n "$ICON_URL" ]; then
+            curl -fsSL "$ICON_URL" -o assets/icon.png || rm -f assets/icon.png
+          fi
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          const String kUrl = String.fromEnvironment('WEB_URL');
+
+          void main() => runApp(const App());
+
+          class App extends StatelessWidget {
+            const App({super.key});
+            @override
+            Widget build(BuildContext context) => const MaterialApp(
+                  debugShowCheckedModeBanner: false,
+                  home: Page(),
+                );
+          }
+
+          class Page extends StatefulWidget {
+            const Page({super.key});
+            @override
+            State<Page> createState() => _PageState();
+          }
+
+          class _PageState extends State<Page> {
+            late final WebViewController c = WebViewController()
+              ..setJavaScriptMode(JavaScriptMode.unrestricted)
+              ..loadRequest(Uri.parse(kUrl));
+
+            @override
+            Widget build(BuildContext context) => PopScope(
+                  canPop: false,
+                  onPopInvokedWithResult: (didPop, _) async {
+                    if (didPop) return;
+                    if (await c.canGoBack()) {
+                      c.goBack();
+                    }
+                  },
+                  child: Scaffold(body: SafeArea(child: WebViewWidget(controller: c))),
+                );
+          }
+          DART
+          python3 - <<'PY'
+          import os,re
+          name=os.environ["APP_NAME"]
+          p="android/app/src/main/AndroidManifest.xml"
+          s=open(p,encoding="utf-8").read()
+          s=re.sub(r'android:label="[^"]*"','android:label="%s"'%name.replace("&","&amp;").replace('"',"&quot;").replace("<","&lt;"),s,count=1)
+          if "android.permission.INTERNET" not in s:
+              s=s.replace("<application",'<uses-permission android:name="android.permission.INTERNET"/>\n    <application',1)
+          if "usesCleartextTraffic" not in s:
+              s=s.replace("<application","<application android:usesCleartextTraffic=\"true\"",1)
+          open(p,"w",encoding="utf-8").write(s)
+          PY
+          if [ -f assets/icon.png ]; then
+            printf '\nflutter_launcher_icons:\n  android: true\n  ios: false\n  image_path: "assets/icon.png"\n' >> pubspec.yaml
+            dart run flutter_launcher_icons
+          fi
+
+      - name: Build APK
+        working-directory: app
+        env:
+          WEB_URL: ${{ inputs.web_url }}
+        run: flutter build apk --release --dart-define=WEB_URL="$WEB_URL"
+
+      - name: Unggah APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-build
+          path: app/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 1
