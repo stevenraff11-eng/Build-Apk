@@ -1,0 +1,83 @@
+name: Build APK
+run-name: "build ${{ inputs.tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL ZIP project (info saja)"
+        required: false
+        default: ""
+      tag:
+        description: "Tag release berisi ZIP project"
+        required: true
+      build_type:
+        description: "debug atau release"
+        required: true
+        default: "release"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - name: Siapkan Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Siapkan Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Unduh ZIP project dari release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          mkdir -p dl src
+          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "*.zip" --dir dl
+          unzip -q -o dl/*.zip -d src
+
+      - name: Cari root project Flutter
+        id: find
+        run: |
+          set -e
+          P=$(find src -name pubspec.yaml -not -path '*/.*' -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          [ -n "$P" ] || { echo "pubspec.yaml tidak ditemukan di ZIP"; exit 1; }
+          echo "root=$(dirname "$P")" >> "$GITHUB_OUTPUT"
+
+      - name: Siapkan platform Android bila belum ada
+        working-directory: ${{ steps.find.outputs.root }}
+        run: |
+          [ -d android ] || flutter create --platforms=android .
+
+      - name: Flutter pub get
+        working-directory: ${{ steps.find.outputs.root }}
+        run: flutter pub get
+
+      - name: Build APK
+        working-directory: ${{ steps.find.outputs.root }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            flutter build apk --debug
+          else
+            flutter build apk --release
+          fi
+
+      - name: Unggah APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-build
+          path: ${{ steps.find.outputs.root }}/build/app/outputs/flutter-apk/*.apk
+          if-no-files-found: error
+          retention-days: 1
