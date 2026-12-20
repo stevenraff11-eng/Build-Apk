@@ -34,6 +34,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: ${{ vars.FLUTTER_VERSION }}
           cache: true
 
       - name: Unduh ZIP project dari release
@@ -63,16 +64,56 @@ jobs:
         working-directory: ${{ steps.find.outputs.root }}
         run: flutter pub get
 
-      - name: Build APK
+      - name: Build APK (naikkan Gradle/AGP/Kotlin otomatis bila diminta Flutter)
         working-directory: ${{ steps.find.outputs.root }}
         env:
           BUILD_TYPE: ${{ inputs.build_type }}
         run: |
-          if [ "$BUILD_TYPE" = "debug" ]; then
-            flutter build apk --debug
-          else
-            flutter build apk --release
-          fi
+          set -o pipefail
+          build() {
+            if [ "$BUILD_TYPE" = "debug" ]; then flutter build apk --debug; else flutter build apk --release; fi
+          }
+          ver() { grep -oE "[0-9]+\.[0-9]+(\.[0-9]+)?" | tail -1; }
+
+          for attempt in 1 2 3 4; do
+            echo "=== Percobaan build $attempt ==="
+            if build 2>&1 | tee build.log; then exit 0; fi
+
+            FIXED=0
+            GRADLE_MIN=$(grep -oP "Gradle version \([0-9.]+\) is lower than Flutter's minimum supported version of \K[0-9]+(\.[0-9]+)+" build.log | head -1 || true)
+            AGP_MIN=$(grep -E "Android Gradle Plugin.*lower than" build.log | head -1 | ver || true)
+            KGP_MIN=$(grep -E "Kotlin.*lower than" build.log | head -1 | ver || true)
+
+            if [ -n "$GRADLE_MIN" ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+              echo ">> Naikkan Gradle ke $GRADLE_MIN"
+              sed -i -E "s#gradle-[0-9.]+-(all|bin)\.zip#gradle-${GRADLE_MIN}-all.zip#" android/gradle/wrapper/gradle-wrapper.properties
+              FIXED=1
+            fi
+            if [ -n "$AGP_MIN" ]; then
+              echo ">> Naikkan Android Gradle Plugin ke $AGP_MIN"
+              for f in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
+                [ -f "$f" ] || continue
+                sed -i -E "s/(com\.android\.(application|library)[\"')]*[[:space:]]+version[[:space:]]+[\"'])[0-9.]+/\1${AGP_MIN}/" "$f"
+                sed -i -E "s/(com\.android\.tools\.build:gradle:)[0-9.]+/\1${AGP_MIN}/" "$f"
+              done
+              FIXED=1
+            fi
+            if [ -n "$KGP_MIN" ]; then
+              echo ">> Naikkan Kotlin ke $KGP_MIN"
+              for f in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
+                [ -f "$f" ] || continue
+                sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"')]*[[:space:]]+version[[:space:]]+[\"'])[0-9.]+/\1${KGP_MIN}/" "$f"
+                sed -i -E "s/(kotlin_version[[:space:]]*=[[:space:]]*[\"'])[0-9.]+/\1${KGP_MIN}/" "$f"
+              done
+              FIXED=1
+            fi
+
+            if [ "$FIXED" = "0" ]; then
+              echo "Tidak ada perbaikan otomatis yang cocok."
+              exit 1
+            fi
+          done
+          exit 1
 
       - name: Unggah APK
         uses: actions/upload-artifact@v4
