@@ -30,7 +30,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Siapkan Flutter
+      - name: Siapkan Flutter (stable terbaru)
         uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -60,30 +60,38 @@ jobs:
         run: |
           [ -d android ] || flutter create --platforms=android .
 
-      - name: Flutter pub get
-        working-directory: ${{ steps.find.outputs.root }}
-        run: flutter pub get
-
-      - name: Build APK (naikkan Gradle/AGP/Kotlin otomatis bila diminta Flutter)
-        working-directory: ${{ steps.find.outputs.root }}
-        env:
-          BUILD_TYPE: ${{ inputs.build_type }}
+      - name: Tulis skrip build
         run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'SH'
+          #!/usr/bin/env bash
+          # pemakaian: build.sh first|legacy
+          MODE="$1"
           set -o pipefail
           build() {
             if [ "$BUILD_TYPE" = "debug" ]; then flutter build apk --debug; else flutter build apk --release; fi
           }
           ver() { grep -oE "[0-9]+\.[0-9]+(\.[0-9]+)?" | tail -1; }
+          major() { echo "${1%%.*}"; }
 
           for attempt in 1 2 3 4; do
-            echo "=== Percobaan build $attempt ==="
+            echo "=== Percobaan build $attempt (mode $MODE) ==="
             if build 2>&1 | tee build.log; then exit 0; fi
 
-            FIXED=0
             GRADLE_MIN=$(grep -oP "Gradle version \([0-9.]+\) is lower than Flutter's minimum supported version of \K[0-9]+(\.[0-9]+)+" build.log | head -1 || true)
             AGP_MIN=$(grep -E "Android Gradle Plugin.*lower than" build.log | head -1 | ver || true)
             KGP_MIN=$(grep -E "Kotlin.*lower than" build.log | head -1 | ver || true)
 
+            # Flutter terbaru butuh Gradle/AGP 9, sedangkan project masih struktur lama:
+            # jangan dipaksa naik, pakai Flutter versi lama.
+            if [ "$MODE" = "first" ]; then
+              if { [ -n "$GRADLE_MIN" ] && [ "$(major "$GRADLE_MIN")" -ge 9 ]; } || { [ -n "$AGP_MIN" ] && [ "$(major "$AGP_MIN")" -ge 9 ]; }; then
+                echo ">> Project memakai struktur Android lama. Beralih ke Flutter versi lama."
+                echo "legacy=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+
+            FIXED=0
             if [ -n "$GRADLE_MIN" ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
               echo ">> Naikkan Gradle ke $GRADLE_MIN"
               sed -i -E "s#gradle-[0-9.]+-(all|bin)\.zip#gradle-${GRADLE_MIN}-all.zip#" android/gradle/wrapper/gradle-wrapper.properties
@@ -107,13 +115,44 @@ jobs:
               done
               FIXED=1
             fi
-
             if [ "$FIXED" = "0" ]; then
-              echo "Tidak ada perbaikan otomatis yang cocok."
+              echo "ERROR: Tidak ada perbaikan otomatis yang cocok untuk error ini."
               exit 1
             fi
           done
           exit 1
+          SH
+          chmod +x "$RUNNER_TEMP/build.sh"
+
+      - name: Flutter pub get
+        working-directory: ${{ steps.find.outputs.root }}
+        run: flutter pub get
+
+      - name: Build APK
+        id: build
+        working-directory: ${{ steps.find.outputs.root }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: bash "$RUNNER_TEMP/build.sh" first
+
+      - name: Siapkan Flutter versi lama (otomatis, bila project struktur lama)
+        if: steps.build.outputs.legacy == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ vars.FLUTTER_LEGACY_VERSION || '3.35.x' }}
+          cache: false
+
+      - name: Build ulang dengan Flutter lama
+        if: steps.build.outputs.legacy == 'true'
+        working-directory: ${{ steps.find.outputs.root }}
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          flutter --version
+          flutter clean
+          flutter pub get
+          bash "$RUNNER_TEMP/build.sh" legacy
 
       - name: Unggah APK
         uses: actions/upload-artifact@v4
