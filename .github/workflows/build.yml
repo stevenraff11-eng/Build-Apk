@@ -1,163 +1,227 @@
 name: Build APK
+
+# run-name WAJIB memuat tag, karena bot mencari run lewat tag di judul run.
 run-name: "build ${{ inputs.tag }}"
 
 on:
   workflow_dispatch:
     inputs:
       zip_url:
-        description: "URL ZIP project (info saja)"
+        description: "URL ZIP project Flutter (release asset)"
         required: false
         default: ""
       tag:
-        description: "Tag release berisi ZIP project"
+        description: "Tag release / kunci build dari bot"
         required: true
       build_type:
-        description: "debug atau release"
-        required: true
+        description: "release / debug"
+        required: false
         default: "release"
+      flutter_version:
+        description: "auto (otomatis) atau versi manual, mis. 3.41.0"
+        required: false
+        default: "auto"
+
+# Tiap build punya group sendiri -> tidak saling antri
+concurrency:
+  group: build-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
+env:
+  CI: "true"
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  BUILD_TYPE: ${{ inputs.build_type }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 60
     steps:
-      - name: Siapkan Java
+      - name: Download ZIP project
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_URL: ${{ inputs.zip_url }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/dl" src
+          ok=0
+          if [ -n "$ZIP_URL" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/dl/project.zip" "$ZIP_URL" && ok=1 || true
+          fi
+          if [ "$ok" != "1" ]; then
+            echo "curl gagal / URL kosong, coba lewat gh release download ($TAG)"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.zip' \
+              --dir "$RUNNER_TEMP/dl" --clobber
+            f=$(ls "$RUNNER_TEMP"/dl/*.zip | head -1)
+            [ "$f" != "$RUNNER_TEMP/dl/project.zip" ] && mv "$f" "$RUNNER_TEMP/dl/project.zip"
+          fi
+          unzip -q -o "$RUNNER_TEMP/dl/project.zip" -d src
+          echo "ZIP diekstrak:"; ls src | head -20
+
+      - name: Locate project
+        id: locate
+        shell: bash
+        run: |
+          set -e
+          pub=$(find src -maxdepth 4 -name pubspec.yaml -not -path '*/.*' -not -path '*/node_modules/*' \
+                | awk '{print length($0) " " $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          if [ -z "$pub" ]; then echo "ERROR: pubspec.yaml tidak ditemukan di ZIP"; exit 1; fi
+          dir=$(dirname "$pub")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Project: $dir"
+          if find src -maxdepth 4 -name .fastbuild | grep -q .; then
+            echo "FAST=1" >> "$GITHUB_ENV"; echo "Fast build aktif"
+          fi
+
+      - name: Pilih versi Flutter
+        id: fver
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        env:
+          REQ: ${{ inputs.flutter_version }}
+        run: |
+          set -e
+          # Versi stable terbaru di bawah 3.44 (sebelum IconData dijadikan final)
+          legacy=$(curl -fsSL https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json \
+            | jq -r '.releases[] | select(.channel=="stable") | .version' \
+            | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | awk -F. '($1<3)||($1==3&&$2<44)' | sort -V | tail -1 || true)
+          legacy=${legacy:-3.41.0}
+
+          fa=""
+          if [ -f pubspec.lock ]; then
+            fa=$(awk '/^  font_awesome_flutter:/{f=1} f&&/^    version:/{gsub(/"/,"",$2);print $2;exit}' pubspec.lock || true)
+          fi
+          if [ -z "$fa" ]; then
+            fa=$(grep -E '^\s*font_awesome_flutter:\s*\S' pubspec.yaml | head -1 \
+                 | sed -E 's/^[^:]*:\s*//; s/[^0-9.]//g' || true)
+          fi
+          major=${fa%%.*}
+
+          if [ -n "$REQ" ] && [ "$REQ" != "auto" ]; then
+            ver="$REQ"; mode="manual"
+          elif [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -lt 11 ]; then
+            ver="$legacy"; mode="legacy"
+            echo "font_awesome_flutter $fa memakai IconData lama -> pin Flutter $ver"
+          else
+            ver=""; mode="stable"
+          fi
+          echo "legacy_version=$legacy" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "Mode Flutter: $mode ${ver:+($ver)}"
+
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - name: Siapkan Flutter (stable terbaru)
+      - name: Setup Flutter (pin versi)
+        if: steps.fver.outputs.version != ''
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.fver.outputs.version }}
+          channel: stable
+          cache: true
+
+      - name: Setup Flutter (stable)
+        if: steps.fver.outputs.version == ''
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: ${{ vars.FLUTTER_VERSION }}
           cache: true
 
-      - name: Unduh ZIP project dari release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -e
-          mkdir -p dl src
-          gh release download "$TAG" --repo "${{ github.repository }}" --pattern "*.zip" --dir dl
-          unzip -q -o dl/*.zip -d src
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('src/**/pubspec.yaml', 'src/**/*.gradle*') }}
+          restore-keys: gradle-${{ runner.os }}-
 
-      - name: Cari root project Flutter
-        id: find
-        run: |
-          set -e
-          P=$(find src -name pubspec.yaml -not -path '*/.*' -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
-          [ -n "$P" ] || { echo "pubspec.yaml tidak ditemukan di ZIP"; exit 1; }
-          echo "root=$(dirname "$P")" >> "$GITHUB_OUTPUT"
-
-      - name: Siapkan platform Android bila belum ada
-        working-directory: ${{ steps.find.outputs.root }}
-        run: |
-          [ -d android ] || flutter create --platforms=android .
-
-      - name: Tulis skrip build
-        run: |
-          cat > "$RUNNER_TEMP/build.sh" <<'SH'
-          #!/usr/bin/env bash
-          # pemakaian: build.sh first|legacy
-          MODE="$1"
-          set -o pipefail
-          build() {
-            if [ "$BUILD_TYPE" = "debug" ]; then flutter build apk --debug; else flutter build apk --release; fi
-          }
-          ver() { grep -oE "[0-9]+\.[0-9]+(\.[0-9]+)?" | tail -1; }
-          major() { echo "${1%%.*}"; }
-
-          for attempt in 1 2 3 4; do
-            echo "=== Percobaan build $attempt (mode $MODE) ==="
-            if build 2>&1 | tee build.log; then exit 0; fi
-
-            GRADLE_MIN=$(grep -oP "Gradle version \([0-9.]+\) is lower than Flutter's minimum supported version of \K[0-9]+(\.[0-9]+)+" build.log | head -1 || true)
-            AGP_MIN=$(grep -E "Android Gradle Plugin.*lower than" build.log | head -1 | ver || true)
-            KGP_MIN=$(grep -E "Kotlin.*lower than" build.log | head -1 | ver || true)
-
-            # Flutter terbaru butuh Gradle/AGP 9, sedangkan project masih struktur lama:
-            # jangan dipaksa naik, pakai Flutter versi lama.
-            if [ "$MODE" = "first" ]; then
-              if { [ -n "$GRADLE_MIN" ] && [ "$(major "$GRADLE_MIN")" -ge 9 ]; } || { [ -n "$AGP_MIN" ] && [ "$(major "$AGP_MIN")" -ge 9 ]; }; then
-                echo ">> Project memakai struktur Android lama. Beralih ke Flutter versi lama."
-                echo "legacy=true" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-            fi
-
-            FIXED=0
-            if [ -n "$GRADLE_MIN" ] && [ -f android/gradle/wrapper/gradle-wrapper.properties ]; then
-              echo ">> Naikkan Gradle ke $GRADLE_MIN"
-              sed -i -E "s#gradle-[0-9.]+-(all|bin)\.zip#gradle-${GRADLE_MIN}-all.zip#" android/gradle/wrapper/gradle-wrapper.properties
-              FIXED=1
-            fi
-            if [ -n "$AGP_MIN" ]; then
-              echo ">> Naikkan Android Gradle Plugin ke $AGP_MIN"
-              for f in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
-                [ -f "$f" ] || continue
-                sed -i -E "s/(com\.android\.(application|library)[\"')]*[[:space:]]+version[[:space:]]+[\"'])[0-9.]+/\1${AGP_MIN}/" "$f"
-                sed -i -E "s/(com\.android\.tools\.build:gradle:)[0-9.]+/\1${AGP_MIN}/" "$f"
-              done
-              FIXED=1
-            fi
-            if [ -n "$KGP_MIN" ]; then
-              echo ">> Naikkan Kotlin ke $KGP_MIN"
-              for f in android/settings.gradle android/settings.gradle.kts android/build.gradle android/build.gradle.kts; do
-                [ -f "$f" ] || continue
-                sed -i -E "s/(org\.jetbrains\.kotlin\.android[\"')]*[[:space:]]+version[[:space:]]+[\"'])[0-9.]+/\1${KGP_MIN}/" "$f"
-                sed -i -E "s/(kotlin_version[[:space:]]*=[[:space:]]*[\"'])[0-9.]+/\1${KGP_MIN}/" "$f"
-              done
-              FIXED=1
-            fi
-            if [ "$FIXED" = "0" ]; then
-              echo "ERROR: Tidak ada perbaikan otomatis yang cocok untuk error ini."
-              exit 1
-            fi
-          done
-          exit 1
-          SH
-          chmod +x "$RUNNER_TEMP/build.sh"
-
-      - name: Flutter pub get
-        working-directory: ${{ steps.find.outputs.root }}
-        run: flutter pub get
+      - name: Terima lisensi Android SDK
+        shell: bash
+        run: yes | flutter doctor --android-licenses >/dev/null 2>&1 || true
 
       - name: Build APK
         id: build
-        working-directory: ${{ steps.find.outputs.root }}
-        env:
-          BUILD_TYPE: ${{ inputs.build_type }}
-        run: bash "$RUNNER_TEMP/build.sh" first
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          set +e
+          flutter --version
+          flutter pub get 2>&1 | tee pub.log
+          pubcode=${PIPESTATUS[0]}
 
-      - name: Siapkan Flutter versi lama (otomatis, bila project struktur lama)
-        if: steps.build.outputs.legacy == 'true'
+          mode=release; [ "$BUILD_TYPE" = "debug" ] && mode=debug
+          flags=""; [ "$FAST" = "1" ] && flags="--no-tree-shake-icons --no-pub"
+
+          code=$pubcode
+          if [ "$pubcode" -eq 0 ]; then
+            flutter build apk --$mode $flags 2>&1 | tee build.log
+            code=${PIPESTATUS[0]}
+          else
+            cp pub.log build.log
+          fi
+
+          legacy=0
+          if [ "$code" -ne 0 ] && grep -qE "RecordUse|is 'final' and can't be extended|Not a constant expression|marked with '@RecordUse'" build.log; then
+            legacy=1
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      # Auto-fix: error IconData/RecordUse -> ulang build dengan Flutter < 3.44
+      - name: Retry - setup Flutter lama
+        if: steps.build.outputs.code != '0' && steps.build.outputs.legacy == '1' && steps.fver.outputs.mode == 'stable'
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ steps.fver.outputs.legacy_version }}
           channel: stable
-          flutter-version: ${{ vars.FLUTTER_LEGACY_VERSION || '3.35.x' }}
           cache: false
 
-      - name: Build ulang dengan Flutter lama
-        if: steps.build.outputs.legacy == 'true'
-        working-directory: ${{ steps.find.outputs.root }}
-        env:
-          BUILD_TYPE: ${{ inputs.build_type }}
+      - name: Retry - build ulang
+        id: retry
+        if: steps.build.outputs.code != '0' && steps.build.outputs.legacy == '1' && steps.fver.outputs.mode == 'stable'
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
         run: |
-          flutter --version
+          set +e
+          echo "Build gagal karena IconData/RecordUse -> ulang dengan Flutter ${{ steps.fver.outputs.legacy_version }}"
+          rm -f pubspec.lock
           flutter clean
           flutter pub get
-          bash "$RUNNER_TEMP/build.sh" legacy
+          flutter build apk --${{ steps.build.outputs.mode }} ${{ steps.build.outputs.flags }} 2>&1 | tee build.log
+          echo "code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+          exit 0
 
-      - name: Unggah APK
+      - name: Cek hasil build
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          code="${{ steps.retry.outputs.code || steps.build.outputs.code }}"
+          if [ "$code" != "0" ]; then
+            echo "BUILD FAILED (exit $code). Baris error utama:"
+            grep -nE "Error:|error:|FAILURE|What went wrong|Execution failed|> " build.log | head -40 || true
+            exit 1
+          fi
+          ls -la build/app/outputs/flutter-apk/ || true
+          ls build/app/outputs/flutter-apk/*.apk >/dev/null
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: apk-build
-          path: ${{ steps.find.outputs.root }}/build/app/outputs/flutter-apk/*.apk
+          path: ${{ steps.locate.outputs.dir }}/build/app/outputs/flutter-apk/*.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 3
