@@ -150,6 +150,61 @@ jobs:
         shell: bash
         run: yes | flutter doctor --android-licenses >/dev/null 2>&1 || true
 
+      - name: Fix compileSdk semua plugin
+        shell: bash
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          # Plugin (library) ber-compileSdk rendah menggagalkan :plugin:checkReleaseAarMetadata.
+          # Paksa compileSdk >= 36 di semua subproject lewat root android/build.gradle(.kts).
+          MARK="bot-fix: force compileSdk"
+          if [ -f android/build.gradle.kts ]; then
+            f=android/build.gradle.kts
+            if ! grep -q "$MARK" "$f"; then
+              cat >> "$f" <<'KTS'
+
+          // bot-fix: force compileSdk
+          subprojects {
+              if (!state.executed) {
+                  afterEvaluate {
+                      val ext = extensions.findByName("android")
+                      if (ext != null) {
+                          try {
+                              val cur = ext.javaClass.methods.firstOrNull { it.name == "getCompileSdk" && it.parameterCount == 0 }?.invoke(ext) as? Int
+                              if (cur == null || cur < 36) {
+                                  ext.javaClass.methods.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }?.invoke(ext, 36)
+                              }
+                          } catch (e: Throwable) { }
+                      }
+                  }
+              }
+          }
+          KTS
+              echo "compileSdk 36 dipaksa ($f)"
+            fi
+          elif [ -f android/build.gradle ]; then
+            f=android/build.gradle
+            if ! grep -q "$MARK" "$f"; then
+              cat >> "$f" <<'GROOVY'
+
+          // bot-fix: force compileSdk
+          subprojects { sp ->
+              def forceSdk = { p ->
+                  def ext = p.extensions.findByName("android")
+                  if (ext != null) {
+                      try {
+                          def cur = null
+                          try { cur = ext.compileSdk } catch (Throwable ignored) {}
+                          if (cur == null || cur < 36) { ext.compileSdkVersion 36 }
+                      } catch (Throwable ignored) {}
+                  }
+              }
+              if (sp.state.executed) { } else { sp.afterEvaluate { p -> forceSdk(p) } }
+          }
+          GROOVY
+              echo "compileSdk 36 dipaksa ($f)"
+            fi
+          fi
+
       - name: Build APK
         id: build
         shell: bash
@@ -213,6 +268,9 @@ jobs:
           if [ "$code" != "0" ]; then
             echo "BUILD FAILED (exit $code). Baris error utama:"
             grep -nE "Error:|error:|FAILURE|What went wrong|Execution failed|> " build.log | head -40 || true
+            echo "--- Detail penyebab (AAR / dependency) ---"
+            grep -n -A8 "CheckAarMetadataWorkAction" build.log | head -30 || true
+            grep -nE "requires libraries and applications|minCompileSdk|minSdk|Dependency '" build.log | head -10 || true
             exit 1
           fi
           ls -la build/app/outputs/flutter-apk/ || true
